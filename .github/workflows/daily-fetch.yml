@@ -1,0 +1,46 @@
+name: 每日抓取政策文件
+
+# 北京时间每天 07:00 运行（北京 = UTC+8，故 UTC 为前一日 23:00）
+on:
+  schedule:
+    - cron: "0 23 * * *"
+  workflow_dispatch: {}   # 支持手动触发，便于测试
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-fetch
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 抓取文档
+        env:
+          TZ: Asia/Shanghai
+        run: python scripts/fetch_documents.py
+
+      - name: 提交新增文档
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add documents
+          if git diff --cached --quiet; then
+            echo "无新增文档，跳过提交。"
+          else
+            git commit -m "docs: 自动抓取政策文件 $(TZ=Asia/Shanghai date +%F)"
+            git push
+          fi
