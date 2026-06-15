@@ -4,7 +4,12 @@ name: 每日抓取政策文件
 on:
   schedule:
     - cron: "0 23 * * *"
-  workflow_dispatch: {}   # 支持手动触发，便于测试
+  workflow_dispatch:
+    inputs:
+      diagnose:
+        description: "仅诊断各站点连通性/状态码（不抓取、不提交），填 1 开启"
+        required: false
+        default: "0"
 
 permissions:
   contents: write
@@ -28,12 +33,19 @@ jobs:
       - name: 安装依赖
         run: pip install -r requirements.txt
 
+      - name: 安装 Chromium（含系统依赖）
+        run: python -m playwright install --with-deps chromium
+
       - name: 抓取文档
         env:
           TZ: Asia/Shanghai
+          # 如站点为地理封锁，在仓库 Settings → Secrets 添加 SCRAPER_PROXY（国内代理）
+          SCRAPER_PROXY: ${{ secrets.SCRAPER_PROXY }}
+          DIAGNOSE: ${{ github.event.inputs.diagnose }}
         run: python scripts/fetch_documents.py
 
       - name: 提交新增文档
+        if: ${{ github.event.inputs.diagnose != '1' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

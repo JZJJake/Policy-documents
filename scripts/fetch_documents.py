@@ -3,13 +3,16 @@
 """
 每日抓取指定政务网站「前日 + 当日」发布的信息，去重后保存到 documents/ 目录。
 
-- 文件名格式：<发布日期>_<标题>.md  （例如 2026-06-15_关于xxx的通知.md）
-- 去重依据：documents/_manifest.json 中已记录的详情页 URL
-- 运行时区：以北京时间（Asia/Shanghai, UTC+8）判断「前日」「当日」
+为突破政务站点的反爬/WAF（对纯 HTTP 客户端返回 403、或列表为前端 JS 渲染），
+本脚本使用真实无头浏览器（Playwright + Chromium）抓取：会执行 JS 人机校验、
+渲染动态列表、并携带完整浏览器指纹（zh-CN / Asia/Shanghai / 真实 UA 与请求头）。
 
-说明：目标站点为四川省 / 绵阳市政务网站，部分为 JS 渲染的列表页。
-脚本对列表页采用「锚点 + 邻近日期」的通用解析方式，首次真实运行后可能需要
-针对个别站点微调选择器（见 SOURCES 与 parse_list）。
+可选代理：若站点为地理封锁，设置环境变量 SCRAPER_PROXY（如
+http://user:pass@host:port 或 socks5://host:port）即可走国内代理，无需改代码。
+
+- 文件名格式：<发布日期>_<标题>.md （例如 2026-06-15_关于xxx的通知.md）
+- 去重依据：documents/_manifest.json 中已记录的详情页 URL
+- 运行时区：以北京时间（UTC+8）判断「前日」「当日」
 """
 
 import os
@@ -17,12 +20,11 @@ import re
 import io
 import sys
 import json
-import time
 import datetime
 from urllib.parse import urljoin
 
-import requests
 from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -36,6 +38,10 @@ TARGET_DATES = {TODAY.isoformat(), YESTERDAY.isoformat()}
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_DIR = os.path.join(ROOT, "documents")
 MANIFEST_PATH = os.path.join(OUT_DIR, "_manifest.json")
+
+PROXY = os.environ.get("SCRAPER_PROXY", "").strip()
+# 仅做连通性诊断（打印各站点状态码后退出），由工作流 workflow_dispatch 传入
+DIAGNOSE = os.environ.get("DIAGNOSE", "").strip() == "1"
 
 # 待抓取的列表页。name 仅用于日志与文档归属标注。
 SOURCES = [
@@ -53,13 +59,14 @@ SOURCES = [
      "url": "https://www.cngy.gov.cn/zcwjk.html?ty=xzxgfwj"},
 ]
 
-HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
-    "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
-               "image/avif,image/webp,*/*;q=0.8"),
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+EXTRA_HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Upgrade-Insecure-Requests": "1",
 }
+
+NAV_TIMEOUT = 60000  # ms
 
 # 匹配 2026-06-15 / 2026/06/15 / 2026.06.15 / 2026年6月15日
 DATE_RE = re.compile(r"(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})")
@@ -78,22 +85,26 @@ def log(msg):
     print(msg, flush=True)
 
 
-def http_get(url, timeout=30):
-    """带重试与编码探测的 GET。SSL 失败时回退到不校验证书。"""
-    last_err = None
-    for attempt, verify in ((1, True), (2, True), (3, False)):
+def fetch_page(page, url):
+    """用浏览器打开 url，处理 JS 人机校验，返回 (html, status)。"""
+    resp = page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
+    status = resp.status if resp else None
+    # 等待网络空闲，让前端列表/校验脚本完成
+    try:
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:  # noqa: BLE001
+        pass
+    # 常见 JS 人机校验（加速乐/安全狗等）会先返回中转页并自动刷新，等待后重试一次
+    html = page.content()
+    if status in (403, 412, 521, 522) or "jsjiami" in html or "redirect" in html.lower()[:2000]:
         try:
-            r = requests.get(url, headers=HEADERS, timeout=timeout, verify=verify)
-            r.raise_for_status()
-            # 政务站点多为 GBK/GB2312，requests 有时探测不准
-            if not r.encoding or r.encoding.lower() in ("iso-8859-1",):
-                r.encoding = r.apparent_encoding or "utf-8"
-            return r.text
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-            log(f"    [warn] GET 失败 (尝试{attempt}, verify={verify}): {e}")
-            time.sleep(2 * attempt)
-    raise last_err
+            page.wait_for_timeout(4000)
+            resp = page.goto(url, wait_until="networkidle", timeout=NAV_TIMEOUT)
+            status = resp.status if resp else status
+            html = page.content()
+        except Exception:  # noqa: BLE001
+            pass
+    return html, status
 
 
 def normalize_date(y, m, d):
@@ -101,10 +112,9 @@ def normalize_date(y, m, d):
 
 
 def find_date_near(anchor):
-    """在锚点自身、title 属性及邻近父节点文本中查找日期。"""
     candidates = [anchor.get("title", "") or "", anchor.get_text(" ", strip=True)]
     parent = anchor
-    for _ in range(3):  # 向上找几层，覆盖 li/tr/div 包裹
+    for _ in range(3):
         parent = parent.parent
         if parent is None:
             break
@@ -117,7 +127,6 @@ def find_date_near(anchor):
 
 
 def parse_list(html, base_url):
-    """通用列表解析：收集 (标题, 详情URL, 发布日期)。"""
     soup = BeautifulSoup(html, "lxml")
     seen = set()
     items = []
@@ -128,7 +137,7 @@ def parse_list(html, base_url):
                 or href.lower().startswith("mailto:")):
             continue
         title = a.get_text(strip=True) or (a.get("title", "") or "").strip()
-        if len(title) < 4:  # 跳过「更多」「首页」等导航
+        if len(title) < 4:
             continue
         date = find_date_near(a)
         if not date:
@@ -142,7 +151,6 @@ def parse_list(html, base_url):
 
 
 def extract_content(html):
-    """从详情页提取正文纯文本。"""
     soup = BeautifulSoup(html, "lxml")
     for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
@@ -178,22 +186,26 @@ def save_manifest(manifest):
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
-def main():
+def run(page):
     os.makedirs(OUT_DIR, exist_ok=True)
     manifest = load_manifest()
     seen = set(manifest.get("seen", []))
 
     log(f"运行时间(北京): {NOW.isoformat()}")
     log(f"目标日期: {sorted(TARGET_DATES)}")
+    log(f"代理: {PROXY or '(无)'}")
 
     new_count = 0
     for src in SOURCES:
         log(f"\n== {src['name']} ==")
         log(f"   {src['url']}")
         try:
-            html = http_get(src["url"])
+            html, status = fetch_page(page, src["url"])
         except Exception as e:  # noqa: BLE001
-            log(f"   [error] 列表页抓取失败，跳过: {e}")
+            log(f"   [error] 列表页打开失败: {e}")
+            continue
+        log(f"   HTTP {status}，页面长度 {len(html)}")
+        if DIAGNOSE:
             continue
 
         items = parse_list(html, src["url"])
@@ -204,17 +216,15 @@ def main():
             if it["url"] in seen:
                 continue
             try:
-                detail_html = http_get(it["url"])
+                detail_html, _ = fetch_page(page, it["url"])
                 body = extract_content(detail_html)
             except Exception as e:  # noqa: BLE001
                 log(f"   [warn] 详情抓取失败: {it['url']} -> {e}")
                 body = "(正文抓取失败，仅保留元信息)"
 
-            fname = f"{it['date']}_{sanitize_filename(it['title'])}.md"
-            fpath = os.path.join(OUT_DIR, fname)
-            # 极少数同名冲突时追加序号
-            n = 1
+            fpath = os.path.join(OUT_DIR, f"{it['date']}_{sanitize_filename(it['title'])}.md")
             base, ext = os.path.splitext(fpath)
+            n = 1
             while os.path.exists(fpath):
                 n += 1
                 fpath = f"{base}_{n}{ext}"
@@ -233,8 +243,33 @@ def main():
             new_count += 1
             log(f"   [+] 已保存: {os.path.basename(fpath)}")
 
-    save_manifest(manifest)
-    log(f"\n完成。本次新增文档 {new_count} 篇。")
+    if not DIAGNOSE:
+        save_manifest(manifest)
+        log(f"\n完成。本次新增文档 {new_count} 篇。")
+
+
+def main():
+    launch_kwargs = {"headless": True,
+                     "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]}
+    if PROXY:
+        launch_kwargs["proxy"] = {"server": PROXY}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(**launch_kwargs)
+        context = browser.new_context(
+            user_agent=USER_AGENT,
+            locale="zh-CN",
+            timezone_id="Asia/Shanghai",
+            viewport={"width": 1366, "height": 768},
+            ignore_https_errors=True,
+            extra_http_headers=EXTRA_HEADERS,
+        )
+        page = context.new_page()
+        try:
+            run(page)
+        finally:
+            context.close()
+            browser.close()
 
 
 if __name__ == "__main__":

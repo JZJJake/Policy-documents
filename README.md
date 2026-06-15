@@ -32,14 +32,31 @@ pip install -r requirements.txt
 python scripts/fetch_documents.py
 ```
 
+## 反屏蔽方案
+
+政务站点对纯 HTTP 客户端（curl / requests）常返回 `403`，多为应用层 WAF / JS 人机校验
+（加速乐、安全狗等）或前端 JS 渲染所致。本项目采用**真实无头浏览器（Playwright +
+Chromium）**抓取以突破：
+
+1. 执行 JS 人机校验、渲染动态列表；
+2. 携带完整浏览器指纹（`zh-CN` / `Asia/Shanghai` / 真实 UA 与请求头）。
+
+**若仍为地理封锁**（仅允许中国大陆 IP）：在仓库 **Settings → Secrets and variables →
+Actions** 添加 secret `SCRAPER_PROXY`（如 `http://user:pass@host:port` 或
+`socks5://host:port`，需国内可访问的代理），脚本会自动经其访问，无需改代码。仍不通时，
+可改用部署在中国大陆的**自托管运行器（self-hosted runner）**。
+
+### 连通性诊断
+
+首次接入时建议先跑诊断，确认每个站点的真实状态码（不抓取、不提交）：
+Actions → **每日抓取政策文件** → **Run workflow** → `diagnose` 填 `1`。
+日志会打印各站点 `HTTP <状态码>`，据此判断是 WAF 已绕过、还是需要加代理。
+
 ## 说明与注意事项
 
 - **定时任务仅在默认分支生效**：`schedule` 触发的工作流只会在仓库默认分支上运行。
-  当前改动位于开发分支，需合并到默认分支后定时任务才会自动执行；合并前可用
+  当前改动位于开发分支，需合并/设为默认分支后定时任务才会自动执行；之前可用
   `workflow_dispatch` 手动测试。
-- **目标站点可能屏蔽数据中心 IP**：这些政务站点对部分非中国大陆 / 数据中心 IP 返回
-  `403`。GitHub Actions 运行器（美国）能否访问需以首次真实运行结果为准；如被屏蔽，
-  需改用可访问的代理或自托管运行器（self-hosted runner）。
-- **列表解析为通用方案**：脚本采用「锚点 + 邻近日期」的方式解析列表页，对服务端渲染的
-  页面有效；若某站点为纯前端 JS 渲染或结构特殊，首次运行后需针对该站点微调
-  `scripts/fetch_documents.py`（`SOURCES` / `parse_list` / `CONTENT_SELECTORS`）。
+- **列表解析为通用方案**：脚本采用「锚点 + 邻近日期」的方式解析列表页；若某站点结构特殊，
+  首次成功访问后可针对该站点微调 `scripts/fetch_documents.py`
+  （`SOURCES` / `parse_list` / `CONTENT_SELECTORS`）。
