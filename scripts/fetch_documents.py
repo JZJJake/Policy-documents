@@ -206,6 +206,9 @@ def run(page):
             continue
         log(f"   HTTP {status}，页面长度 {len(html)}")
         if DIAGNOSE:
+            snippet = re.sub(r"\s+", " ",
+                             BeautifulSoup(html, "lxml").get_text(" ", strip=True))[:300]
+            log(f"   正文片段: {snippet}")
             continue
 
         items = parse_list(html, src["url"])
